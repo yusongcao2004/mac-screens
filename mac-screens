@@ -1,0 +1,164 @@
+#!/bin/bash
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+Usage: mac-screens [--dry-run] off [--lock] | on | toggle [--lock] | status | black
+       mac-screens check-idle < assertion-summary
+       mac-screens --help
+USAGE
+}
+
+bad_args() { usage >&2; exit 2; }
+
+preview=false
+if [[ ${1:-} == --dry-run ]]; then preview=true; shift; fi
+[[ $# -gt 0 ]] || bad_args
+action=$1
+shift
+repeat=false
+case "$action" in
+    off|toggle)
+        if [[ $# == 1 && $1 == --lock ]]; then repeat=true
+        elif [[ $# != 0 ]]; then bad_args; fi ;;
+    on|status|black) [[ $# == 0 ]] || bad_args ;;
+    check-idle) [[ $# == 0 && $preview == false ]] || bad_args ;;
+    --help|-h) [[ $# == 0 && $preview == false ]] || bad_args; usage; exit 0 ;;
+    *) bad_args ;;
+esac
+
+case "$action" in
+    black|check-idle)
+        program=$0
+        [[ $program == /* ]] || program=./$program
+        while [[ -L $program ]]; do
+            target=$(readlink "$program")
+            if [[ $target == /* ]]; then program=$target
+            else program=${program%/*}/$target; fi
+        done
+        root=${program%/*}
+        if [[ $action == check-idle ]]; then
+            # macOS awk truncates fields at NUL. Keep a corrupt flag invalid.
+            LC_ALL=C tr '\000' '?' | LC_ALL=C awk -f "$root/check-idle.awk"
+            exit $?
+        fi
+        if "$preview"; then echo 'Open build/blackout in the current graphical session'; exit 0; fi
+        if [[ ! -x "$root/build/blackout" || -d "$root/build/blackout" ]]; then
+            echo 'Build build/blackout first using the command in README.md.' >&2
+            exit 1
+        fi
+        exec "$root/build/blackout" ;;
+esac
+
+awake_job=local.mac-screens.awake
+repeat_job=local.mac-screens.repeat
+hold=(/usr/bin/caffeinate -i -m -s)
+wake=(caffeinate -u -t 1)
+standby=(pmset displaysleepnow)
+
+list_jobs() {
+    # launchctl separates PID, exit status and the complete label with tabs.
+    launchctl list | awk -F '\t' -v a="$awake_job" -v r="$repeat_job" \
+        'NF == 3 && ($3 == a || $3 == r) {print $3}' || {
+        echo 'Cannot read the launchd job list for this session.' >&2
+        return 1
+    }
+}
+
+registered=''
+if ! "$preview"; then
+    if [[ $action != status ]]; then
+        # A second terminal must finish its transition before we read the job list.
+        # The OS releases this descriptor lock even if the script is interrupted.
+        private_tmp=$(getconf DARWIN_USER_TEMP_DIR)
+        [[ -n $private_tmp && -d $private_tmp && -O $private_tmp ]] || {
+            echo 'Cannot locate the current user temporary directory.' >&2; exit 1;
+        }
+        umask 077
+        exec 9>>"${private_tmp%/}/mac-screens.lock"
+        lockf -t 10 9
+    fi
+    registered=$(list_jobs)
+fi
+
+has_job() { [[ $'\n'$1$'\n' == *$'\n'"$2"$'\n'* ]]; }
+
+describe_state() {
+    if has_job "$registered" "$repeat_job"; then echo 'OFF (repeat requested)'
+    elif has_job "$registered" "$awake_job"; then echo 'OFF'
+    else echo 'ON'; fi
+}
+
+ensure_job() {
+    local label=$1
+    shift
+    if ! has_job "$registered" "$label"; then launchctl submit -l "$label" -- "$@"; fi
+}
+
+remove_job() {
+    local label=$1 attempt remaining requested=true
+    launchctl remove "$label" || requested=false
+    # Removal is asynchronous. Let the repeat job leave before requesting wake.
+    for ((attempt=0; attempt<40; attempt++)); do
+        remaining=$(list_jobs) || return 1
+        if ! has_job "$remaining" "$label"; then return 0; fi
+        if ! "$requested"; then
+            echo "Could not remove $label. Retry on." >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    echo "Removal is still pending for $label. Retry on." >&2
+    return 1
+}
+
+displays_off() {
+    local added_repeat=false
+    if "$preview"; then
+        echo "Hold system awake: ${hold[*]}"
+        echo "Request display sleep: ${standby[*]}"
+        if "$repeat"; then echo 'Repeat the sleep request every 2 seconds until on.'; fi
+        return 0
+    fi
+    ensure_job "$awake_job" "${hold[@]}" || return 1
+    if "$repeat" && ! has_job "$registered" "$repeat_job"; then
+        if ! ensure_job "$repeat_job" /bin/sh -c 'while /bin/sleep 2; do /usr/bin/pmset displaysleepnow || exit 1; done'; then
+            if ! has_job "$registered" "$awake_job"; then remove_job "$awake_job"; fi
+            return 1
+        fi
+        added_repeat=true
+    fi
+    if ! "${standby[@]}"; then
+        # Try both cleanups even if the first removal fails.
+        if "$added_repeat"; then remove_job "$repeat_job" || :; fi
+        if ! has_job "$registered" "$awake_job"; then remove_job "$awake_job"; fi
+        return 1
+    fi
+    echo OFF
+}
+
+displays_on() {
+    if "$preview"; then
+        echo 'Remove the repeat and keep-awake jobs if registered.'
+        echo "Request wake: ${wake[*]}"
+        return 0
+    fi
+    if has_job "$registered" "$repeat_job"; then remove_job "$repeat_job" || return 1; fi
+    if has_job "$registered" "$awake_job"; then remove_job "$awake_job" || return 1; fi
+    "${wake[@]}" || return 1
+    echo ON
+}
+
+case "$action" in
+    off) displays_off ;;
+    on) displays_on ;;
+    toggle)
+        if "$preview"; then
+            echo 'If ON:'; displays_off
+            echo 'If OFF:'; displays_on
+        elif has_job "$registered" "$awake_job" || has_job "$registered" "$repeat_job"; then displays_on
+        else displays_off; fi ;;
+    status)
+        if "$preview"; then echo 'Read the two mac-screens job labels from launchctl list.'
+        else describe_state; fi ;;
+esac

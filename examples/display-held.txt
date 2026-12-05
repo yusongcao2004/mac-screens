@@ -1,0 +1,3 @@
+Assertion status system-wide:
+   PreventUserIdleDisplaySleep   1
+   PreventUserIdleSystemSleep    1
