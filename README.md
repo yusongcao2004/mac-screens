@@ -1,5 +1,7 @@
 # mac-screens
 
+English · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md)
+
 I use this shell command on macOS to put my displays to sleep while a job keeps running. When I want to keep the displays powered, I can put a black window on each screen instead. I run the examples below from the repository directory.
 
 ## Put the displays to sleep
